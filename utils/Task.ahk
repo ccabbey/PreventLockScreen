@@ -1,38 +1,42 @@
 #Requires AutoHotkey v2.0
-/** @class
- * Task类对SetTimer进行了封装，可以延后运行。  
- * 还提供了一些辅助功能。
- */
+#Include Debug.ahk
+
 class Task {
     __new(callback, period) {
         this.task := callback
         this.period := period
         this.running := false
+        this.timerId := 0
     }
 
-    /** 启动任务 */
     Start() {
-        SetTimer(this.task, this.period)
+        this.timerId := SetTimer(this.task, this.period)
         this.running := true
+        DebugLog A_ThisFunc, "定时任务已启动，周期 " this.period "ms", "DEBUG"
     }
 
-    /** 停止任务 */
     Stop() {
-        SetTimer(this.task, 0)
+        if this.timerId
+            SetTimer(this.timerId, 0)
+        else
+            SetTimer(this.task, 0)
+        this.timerId := 0
         this.running := false
+        DebugLog A_ThisFunc, "定时任务已停止", "DEBUG"
     }
 
-    /** 重新启动任务 */
     Restart() {
         this.Stop()
         this.Start()
     }
 
-    /** 修改任务的触发周期 */
     ChangePeriod(newPeriod) {
         this.period := newPeriod
         this.Stop()
         this.Start()
+    }
 
+    __Delete() {
+        this.Stop()
     }
 }

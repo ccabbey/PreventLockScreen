@@ -1,75 +1,105 @@
 #Requires AutoHotkey v2.0
+#Include ..\utils\Debug.ahk
+#Include ..\utils\Config.ahk
+#Include ..\utils\Lang.ahk
+#Include ModuleBase.ahk
 
-class BlackoutModule {
-
+class BlackoutModule extends ModuleBase {
     __new() {
+        this.name := "Blackout"
+        this.configSection := "Blackout"
         this.cloaks := []
         this.enabled := false
-        this.targetMonitor := 0
+        this.targetMonitor := Config.Get("Blackout", "TargetMonitor", 0)
+        this.LoadConfig()
     }
 
     Enable() {
-        if !this.enabled {
-            if this.targetMonitor == 0 {
-                loop MonitorGetCount()
-                    this.setMonitorCloak(A_Index)   ; Loop once for each monitor
-            }
-            else {
-                try {
-                    this.setMonitorCloak(this.targetMonitor)
-                }
-                catch {
-                    ;targetMonitor不存在？
-                    DebugLog A_ThisFunc, this.targetMonitor ' 号显示器似乎不存在，是否插拔了显示器接口？'
-                }
-            }
-            this.enabled := true
-        }
-    }
-    Disable() {
-        if this.enabled {
-            if (this.cloaks.Length > 0) {                              ; If guis are present
-                for _, cloak in this.cloaks                              ; Loop through the list
-                    cloak.Destroy()                                   ; And destroy each one
-                this.cloaks := []                                      ; Clear gui list
-            }
-            this.enabled := false
-        }
-    }
-
-    Toggle() {
         if this.enabled
-            this.Disable()
-        else
-            this.Enable()
+            return
+        try {
+            this.createCloaks()
+            this.SetEnabled(true)
+            DebugLog A_ThisFunc, "黑屏遮罩已启用，目标显示器: " this.targetMonitor, "INFO"
+        }
+        catch as e {
+            DebugLog A_ThisFunc, "启用黑屏失败: " e.Message, "ERROR"
+            this.removeCloaks()
+        }
     }
 
-    /** @description 在所有显示器上绘制黑色遮罩 */
-    makeCloak(l, t, r, b) {                        ; Nested function to make guis
-        x := l, y := t, w := Abs(l + r), h := Abs(t + b)        ; Set x y width height using LTRB
-        , cloak := Gui('+AlwaysOnTop -Caption -DPIScale')      ; Make gui with no window border
-        , cloak.BackColor := 0x0                               ; Make it black
-        , cloak.Show()                                         ; Show it
-        , cloak.Move(x, y, w, h)                               ; Resize it to fill the monitor
-        return cloak                                          ; Return gui object
+    Disable() {
+        if !this.enabled
+            return
+        this.removeCloaks()
+        this.SetEnabled(false)
+        DebugLog A_ThisFunc, "黑屏遮罩已禁用", "INFO"
+    }
+
+    GetMenuItems() {
+        return [
+            {type: "toggle", text: Lang.T("menu_blackout_toggle"), module: "Blackout"},
+            {type: "action", text: Lang.T("menu_blackout_target"), callback: ObjBindMethod(this, "SetTargetMonitor")},
+        ]
+    }
+
+    createCloaks() {
+        if this.targetMonitor == 0 {
+            loop MonitorGetCount()
+                this.setMonitorCloak(A_Index)
+        }
+        else {
+            this.setMonitorCloak(this.targetMonitor)
+        }
+    }
+
+    removeCloaks() {
+        for _, cloak in this.cloaks
+            try cloak.Destroy()
+        this.cloaks := []
+    }
+
+    makeCloak(l, t, r, b) {
+        x := l, y := t, w := r - l, h := b - t
+        cloak := Gui('+AlwaysOnTop -Caption -DPIScale')
+        cloak.BackColor := 0x0
+        cloak.Show()
+        cloak.Move(x, y, w, h)
+        return cloak
     }
 
     setMonitorCloak(index) {
-        MonitorGet(index, &l, &t, &r, &b)                     ; Get left, top, right, and bottom coords
-        this.cloaks.Push(this.makeCloak(l, t, r, b))   ; Make a black GUI using coord then add to list
+        MonitorGet(index, &l, &t, &r, &b)
+        this.cloaks.Push(this.makeCloak(l, t, r, b))
     }
 
     SetTargetMonitor(*) {
-        prompt := '当前显示器数: ' MonitorGetCount() '`r`n'
-        prompt .= '设置目标显示器: ( 0 = 所有显示器, X = 仅 X 号显示器) '
+        prompt := Lang.T("blackout_input_prompt", MonitorGetCount())
         loop {
-            param := InputBox(prompt, '黑屏功能设置', 'w350 h150', this.targetMonitor).Value
-            if param <= MonitorGetCount() {
-                this.targetMonitor := param
+            ib := InputBox(prompt, Lang.T("blackout_input_title"), 'w350 h150', this.targetMonitor)
+            if (ib.Result != 'OK')
+                return
+            v := Trim(ib.Value)
+            if !IsInteger(v) {
+                MsgBox(Lang.T("blackout_input_error"))
+                continue
+            }
+            v := Integer(v)
+            if (v >= 0 && v <= MonitorGetCount()) {
+                this.targetMonitor := v
+                Config.Set("Blackout", "TargetMonitor", v)
+                DebugLog A_ThisFunc, "目标显示器已设为 " v, "INFO"
+                if this.enabled {
+                    this.removeCloaks()
+                    try this.createCloaks()
+                    catch as e {
+                        DebugLog A_ThisFunc, "切换目标显示器后重建遮罩失败: " e.Message, "ERROR"
+                        this.SetEnabled(false)
+                    }
+                }
                 break
             }
-            else
-                msgbox(param ' 号显示器不存在，当前只有 ' MonitorGetCount() ' 个显示器！')
+            MsgBox(Lang.T("blackout_monitor_not_exist", v, MonitorGetCount()))
         }
     }
 }

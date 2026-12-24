@@ -1,43 +1,60 @@
 #Requires AutoHotkey v2.0
 #Include ..\utils\Debug.ahk
+#Include ModuleBase.ahk
 
-class TopmostModule {
-    OnSetTopmostCallback := unset
-    OnCancelTopmostCallback := unset
+class TopmostModule extends ModuleBase {
+    OnSetTopmostCallback := ""
+    OnCancelTopmostCallback := ""
 
     __new() {
-        this.activeWinTitle := ''
-        this.excludes := 'Program Manager'
+        this.name := "Topmost"
+        this.configSection := "Topmost"
+        this.activeWinHwnd := 0
+        this.activeWinTitle := ""
+        this.excludes := "Program Manager"
+        this.enabled := false
+    }
+
+    Enable() {
+        this.SetEnabled(true)
+    }
+
+    Disable() {
+        this.SetEnabled(false)
     }
 
     SetTopmost(winTitle := 'A') {
-        if this.activeWinTitle != '' {
+        if this.activeWinHwnd != 0
             this.CancelTopMost()
-        }
-        ;通过 WinGetExStyle 获取窗口的扩展样式，然后判断是否包含 WS_EX_TOPMOST（值为 0x00000008），来判断窗口是否为“置顶”状态
-        winTitle := WinGetTitle(winTitle)
-        if InStr(this.excludes, winTitle) > 0
+        hwnd := WinGetID(winTitle)
+        title := WinGetTitle(hwnd)
+        if InStr(this.excludes, title) > 0
             return
-        exStyle := WinGetExStyle(winTitle)
-        WinSetAlwaysOnTop(1, winTitle)
-        this.activeWinTitle := winTitle
-        this.OnSetTopmostCallback(winTitle)
+        WinSetAlwaysOnTop(1, hwnd)
+        this.activeWinHwnd := hwnd
+        this.activeWinTitle := title
+        DebugLog A_ThisFunc, "窗口已置顶: " title, "INFO"
+        if (this.OnSetTopmostCallback != "")
+            this.OnSetTopmostCallback(title)
     }
 
     CancelTopMost(*) {
-        if this.activeWinTitle != '' {
-            winTitle := this.activeWinTitle
+        if this.activeWinHwnd != 0 {
+            hwnd := this.activeWinHwnd
+            title := this.activeWinTitle
             try {
-                exStyle := WinGetExStyle(winTitle)
-                if (exStyle & 0x8 != 0) {    ; 0x8 即 WS_EX_TOPMOST
-                    WinSetAlwaysOnTop(0, winTitle)
-                }
+                exStyle := WinGetExStyle(hwnd)
+                if (exStyle & 0x8 != 0)
+                    WinSetAlwaysOnTop(0, hwnd)
             }
-            catch {
-                ;如果无法获取到此窗口的Title，则程序可能已经被关闭了
+            catch as e {
+                DebugLog A_ThisFunc, "取消置顶时窗口可能已关闭: " e.Message, "WARN"
             }
-            this.activeWinTitle := ''
-            this.OnCancelTopmostCallback(winTitle)
+            this.activeWinHwnd := 0
+            this.activeWinTitle := ""
+            DebugLog A_ThisFunc, "窗口已取消置顶: " title, "INFO"
+            if (this.OnCancelTopmostCallback != "")
+                this.OnCancelTopmostCallback(title)
         }
     }
 }

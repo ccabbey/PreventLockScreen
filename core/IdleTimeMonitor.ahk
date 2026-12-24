@@ -1,86 +1,84 @@
 #Requires AutoHotkey v2.0
 #Include ..\utils\Task.ahk
 #Include ..\utils\Debug.ahk
+#Include ..\utils\Config.ahk
+#Include ..\utils\EventBus.ahk
 
-;通过鼠标坐标变化来判断电脑是否处在Idle状态
 class IdleTimeMonitor {
-    /** 父级注册的锁屏事件回调方法 */
-    OnMaxIdleTimeReachedCallback := unset
-    DirPath := A_AppData '\PLSHpr\'
-    ConfigFile := this.DirPath 'PLSHpr.ini'
+    eventBus := ""
 
     __new() {
-
-        ;检查配置文件
-        if !DirExist(this.DirPath)
-            DirCreate(this.DirPath)
-        if !FileExist(this.ConfigFile) {
-            content := "[IdleTimeMonitor]`n"
-            content .= 'MaxIdleTime = 120'
-            FileAppend(content, this.ConfigFile)
-        }
-        this.monitorTask := Task(ObjBindMethod(this, 'MonitorTaskRoutine'), 60000)
+        Config.EnsureFile()
+        period := Config.GetDuration("IdleTimeMonitor", "MonitorPeriod", 60000)
+        this.monitorTask := Task(ObjBindMethod(this, 'MonitorTaskRoutine'), period)
         this.running := false
-        ; 最大闲置运行时间限制，单位min
-        this.MaxIdleTime := IniRead(this.ConfigFile, 'IdleTimeMonitor', 'MaxIdleTime')
-        ; 当前闲置时间，单位min
         this.CurrentIdleTime := 0
-        ; 当前服务启动时间戳，单位ms（windows内置计时器）
+        this.CurrentIdleTimeMs := 0
         this.CachedTimeStamp := 0
-
         this.LastMousePosX := unset
         this.LastMousePosY := unset
+
+        OnMessage(0x007E, ObjBindMethod(this, 'OnDisplayChange'))
     }
 
-    Start() {
-        ; 启动服务时先初始化成员变量
+    SetEventBus(bus) {
+        this.eventBus := bus
+    }
+
+    OnDisplayChange(wParam, lParam, msg, hwnd) {
+        if this.running {
+            this.RefreshMouseBaseline()
+            DebugLog A_ThisFunc, "检测到显示拓扑变化，已刷新鼠标坐标基线", "INFO"
+        }
+    }
+
+    RefreshMouseBaseline() {
         MouseGetPos(&X, &Y)
         this.LastMousePosX := X
         this.LastMousePosY := Y
         this.CachedTimeStamp := A_TickCount
+    }
+
+    Start() {
+        this.RefreshMouseBaseline()
         this.CurrentIdleTime := 0
-        this.MaxIdleTime := IniRead(this.ConfigFile, 'IdleTimeMonitor', 'MaxIdleTime')
+        this.CurrentIdleTimeMs := 0
 
         this.monitorTask.Start()
         this.running := true
-        DebugLog A_ThisFunc, "开始运行闲置检测服务"
-        DebugLog A_ThisFunc, "StartingTimeStamp: " this.CachedTimeStamp
+        DebugLog A_ThisFunc, "开始运行闲置检测服务", "INFO"
+        DebugLog A_ThisFunc, "StartingTimeStamp: " this.CachedTimeStamp, "DEBUG"
     }
 
     Stop() {
         if this.running {
             this.monitorTask.Stop()
             this.running := false
-            DebugLog A_ThisFunc, "停止运行闲置检测服务"
+            DebugLog A_ThisFunc, "停止运行闲置检测服务", "INFO"
         }
-
     }
 
-    /** 监视任务流程 */
     MonitorTaskRoutine() {
-        DebugLog A_ThisFunc, "检查当前闲置状态..."
-        ;先获取当前鼠标坐标
+        DebugLog A_ThisFunc, "检查当前闲置状态...", "DEBUG"
         X := Y := 0
         MouseGetPos(&X, &Y)
-        DebugLog A_ThisFunc, "原始坐标: " this.LastMousePosX ", " this.LastMousePosY
-        DebugLog A_ThisFunc, "当前坐标: " X ", " Y
-        DebugLog A_ThisFunc, "当前闲置时间：" this.CurrentIdleTime " mins"
+        DebugLog A_ThisFunc, "原始坐标: " this.LastMousePosX ", " this.LastMousePosY, "DEBUG"
+        DebugLog A_ThisFunc, "当前坐标: " X ", " Y, "DEBUG"
 
-        ; 更新闲置时间
-        this.CurrentIdleTime := Round((A_TickCount - this.CachedTimeStamp) / 1000 / 60, 1)
+        elapsedMs := A_TickCount - this.CachedTimeStamp
+        this.CurrentIdleTimeMs := elapsedMs
+        this.CurrentIdleTime := Round(elapsedMs / 60000, 1)
 
-        ;如果鼠标坐标变更，则闲置时间清零
-        if (this.LastMousePosX != X and this.LastMousePosY != Y) {
+        if (this.LastMousePosX != X or this.LastMousePosY != Y) {
             this.LastMousePosX := X
             this.LastMousePosY := Y
             this.CachedTimeStamp := A_TickCount
-            DebugLog A_ThisFunc, "检测到鼠标坐标更新，重置闲置时间"
+            this.CurrentIdleTimeMs := 0
+            this.CurrentIdleTime := 0
+            DebugLog A_ThisFunc, "检测到鼠标坐标更新，重置闲置时间", "DEBUG"
         }
 
-        ;检查是否到达最大闲置时间
-        if this.CurrentIdleTime > this.MaxIdleTime {
-            this.OnMaxIdleTimeReachedCallback()
-        }
+        if this.eventBus != ""
+            this.eventBus.Publish("IdleTick", this.CurrentIdleTimeMs)
     }
-
 }

@@ -2,13 +2,24 @@
 
 #Include core\LockScreenMonitor.ahk
 #Include core\IdleTimeMonitor.ahk
-#include mods\BlackoutModule.ahk
-#include mods\PreventLockModule.ahk
+#Include mods\BlackoutModule.ahk
+#Include mods\PreventLockModule.ahk
 #Include mods\TopmostModule.ahk
+#Include mods\ModuleBase.ahk
 #Include utils\Task.ahk
 #Include utils\Debug.ahk
+#Include utils\Config.ahk
+#Include utils\Lang.ahk
+#Include utils\EventBus.ahk
 
-VERSION := "锁屏助手 v1.6.5"
+CoordMode "Mouse", "Screen"
+try DllCall("SetProcessDpiAwarenessContext", "ptr", -4)
+catch
+    try DllCall("SetProcessDPIAware")
+
+Lang.Init()
+
+VERSION := Lang.T("version")
 A_IconTip := VERSION
 
 Persistent
@@ -17,100 +28,132 @@ Persistent
 app := AppController()
 app.InitTrayMenu()
 
-;全局热键注册
-+ESC:: app.ToggleBlackout() ;Shift+ESC
-^+!A:: app.AddTopmost()  ;ctrl+shift+alt+A
-^+!Z:: app.CancelTopmost()  ;ctrl+shift+alt+Z
++ESC:: app.ToggleBlackout()
+^+!A:: app.AddTopmost()
+^+!Z:: app.CancelTopmost()
 
 class AppController {
-
     __new() {
+        this.bus := EventBus()
 
-        ;load services
         this.services := {}
         this.services.lockscreenMonitor := LockScreenMonitor()
-        this.services.lockscreenMonitor.OnScreenLockedCallback := ObjBindMethod(this, 'Event_OnScreenLocked')
-
+        this.services.lockscreenMonitor.SetEventBus(this.bus)
         this.services.idleMonitor := IdleTimeMonitor()
-        this.services.idleMonitor.OnMaxIdleTimeReachedCallback := ObjBindMethod(this, 'Event_OnMaxIdleTimeReached')
-        ;load mods
+        this.services.idleMonitor.SetEventBus(this.bus)
+
         this.mods := {}
         this.mods.PreventLock := PreventLockModule()
-
+        this.mods.PreventLock.SetEventBus(this.bus)
         this.mods.Blackout := BlackoutModule()
-
         this.mods.Topmost := TopmostModule()
-        this.mods.Topmost.OnSetTopmostCallback := ObjBindMethod(this, 'Event_OnSetTopmost')
-        this.mods.Topmost.OnCancelTopmostCallback := ObjBindMethod(this, 'Event_OnCancelTopmost')
 
+        ; 统一注入状态变更回调
+        for _, m in this.mods.OwnProps()
+            m.OnStateChanged := ObjBindMethod(this, "OnModuleStateChanged")
+
+        ; Topmost 维持属性回调
+        this.mods.Topmost.OnSetTopmostCallback := ObjBindMethod(this, "OnSetTopmost")
+        this.mods.Topmost.OnCancelTopmostCallback := ObjBindMethod(this, "OnCancelTopmost")
+
+        this.tray := ""
+        this.menuItems := []
+
+        ; 服务常驻
+        this.services.lockscreenMonitor.Start()
+        this.services.idleMonitor.Start()
     }
 
-    /** @description 修改托盘菜单，删除默认选项，增加功能选项和回调
-     */
     InitTrayMenu() {
         this.tray := A_TrayMenu
         this.tray.Delete
-        this.tray.add(VERSION, (*) => {})
-        this.tray.Disable(VERSION)
-        this.tray.add   ;seperator
 
-        this.tray.Add("防止自动锁屏", (*) => this.TogglePreventLock())
+        spec := []
+        spec.Push({type: "header", text: VERSION})
+        spec.Push({type: "separator"})
+        for _, it in this.mods.PreventLock.GetMenuItems()
+            spec.Push(it)
+        spec.Push({type: "submenu", text: Lang.T("menu_blackout"), items: this.mods.Blackout.GetMenuItems()})
+        spec.Push({type: "separator"})
+        spec.Push({type: "submenu", text: Lang.T("menu_topmost"), menuRef: "topmostMenu"})
+        spec.Push({type: "separator"})
+        spec.Push({type: "toggle", text: Lang.T("menu_suspend_hotkeys"), callback: (*) => this.ToggleSuspend()})
+        spec.Push({type: "action", text: Lang.T("menu_exit"), callback: (*) => ExitApp()})
 
-        this.tray.blackout := Menu()
-        this.tray.Blackout.add("设置目标显示器", ObjBindMethod(this.mods.blackout, "SetTargetMonitor"))
-        this.tray.Add("黑屏 Shift+ESC", this.tray.blackout)
-        this.tray.add   ;seperator
-
-        ;设置置顶窗口模块菜单
-        this.tray.topmost := Menu()
-        this.tray.add('置顶窗口 Ctrl+Shift+Alt+A/Z', this.tray.topmost)
-
-        this.tray.add   ;seperator
-        this.tray.add("停用热键", (*) => this.ToggleSuspend())
-        this.tray.Add("退出", (*) => ExitApp())
-
-        TrayTip "后台待命中`r`n使用托盘菜单右键操作", "锁屏助手", 1
-        DebugLog A_ThisFunc, '托盘功能初始化完成...'
+        this.BuildMenu(spec, this.tray)
+        this.RefreshMenuState()
+        TrayTip Lang.T("traytip_ready"), Lang.T("traytip_title"), 1
+        DebugLog A_ThisFunc, "托盘功能初始化完成...", "INFO"
     }
 
-    /** @description 切换防止自动锁屏功能开关 */
-    TogglePreventLock(*) {
-        this.mods.PreventLock.toggle()
-        this.tray.ToggleCheck('3&')
-        if this.mods.PreventLock.enabled {
-            ; 启动锁屏状态监视服务
-            this.services.lockscreenMonitor.Start()
-            ;启动闲置时间监视服务
-            this.services.idleMonitor.Start()
-            TrayTip("防锁屏功能已启用", "注意", 1)
-            SetTimer(() => TrayTip(), -2000)
-        }
-        else {
-            this.services.lockscreenMonitor.Stop()
-            TrayTip("防锁屏功能已禁用", "注意", 1)
-            SetTimer(() => TrayTip(), -2000)
+    BuildMenu(items, parentMenu) {
+        for _, item in items {
+            switch item.type {
+                case "header":
+                    parentMenu.Add(item.text, (*) => {})
+                    parentMenu.Disable(item.text)
+                case "separator":
+                    parentMenu.Add()
+                case "toggle":
+                    if item.HasProp("module") {
+                        modName := item.module
+                        parentMenu.Add(item.text, (*) => this.ToggleModule(modName))
+                        this.menuItems.Push({menu: parentMenu, text: item.text, module: modName})
+                    }
+                    else {
+                        cb := item.callback
+                        parentMenu.Add(item.text, cb)
+                        this.menuItems.Push({menu: parentMenu, text: item.text, module: ""})
+                    }
+                case "action":
+                    cb := item.callback
+                    parentMenu.Add(item.text, cb)
+                case "submenu":
+                    sub := Menu()
+                    if item.HasProp("menuRef")
+                        this.%item.menuRef% := sub
+                    if item.HasProp("items")
+                        this.BuildMenu(item.items, sub)
+                    parentMenu.Add(item.text, sub)
+            }
         }
     }
 
-    /** @description 切换黑屏遮罩功能开关 */
-    ToggleBlackout(*) {
-        if !this.mods.blackout.enabled
-            this.mods.blackout.Enable()
+    ToggleModule(name) {
+        mod := this.mods.%name%
+        if mod.enabled
+            mod.Disable()
         else
-            this.mods.blackout.Disable()
-
-        this.tray.ToggleCheck('黑屏 Shift+ESC')
-        return
+            mod.Enable()
     }
 
-    /** @description 切换停用热键功能开关 */
+    OnModuleStateChanged(mod, name, enabled) {
+        DebugLog A_ThisFunc, "模块状态变更: " name " => " (enabled ? "启用" : "禁用"), "DEBUG"
+        this.RefreshMenuState()
+    }
+
+    RefreshMenuState() {
+        for _, item in this.menuItems {
+            if (item.module != "") {
+                if this.mods.%item.module%.enabled
+                    item.menu.Check(item.text)
+                else
+                    item.menu.Uncheck(item.text)
+            }
+        }
+    }
+
+    ToggleBlackout(*) {
+        this.ToggleModule("Blackout")
+    }
+
     ToggleSuspend(*) {
-        TraySetIcon(, , 1)    ;freeze icon
+        TraySetIcon(, , 1)
         Suspend(-1)
-        this.tray.ToggleCheck("停用热键")
+        this.tray.ToggleCheck(Lang.T("menu_suspend_hotkeys"))
+        DebugLog A_ThisFunc, "热键已停用/恢复", "INFO"
     }
 
-    /** 置顶当前活动窗口 */
     AddTopmost() {
         this.mods.Topmost.SetTopmost('A')
     }
@@ -119,58 +162,13 @@ class AppController {
         this.mods.Topmost.CancelTopmost()
     }
 
-    ;----------------
-    ;events callback
-    ;----------------
-
-    /** 锁屏事件回调方法 */
-    ;;已确认此实现会导致锁屏后屏幕仍然周期性点亮，但具体原因不明，大概率是TogglePreventLock方法有某种bug
-    ;Event_OnScreenLocked(*) { ;如果不设置任意入参*，则回调方法就不能正确的定位到AppController类，不知原理是什么
-    ;    DebugLog A_ThisFunc, "收到锁屏事件通知"
-    ;    if this.mods.PreventLock.enabled {
-    ;        this.TogglePreventLock()
-    ;        ;this.services.lockscreenMonitor.Stop()
-    ;        DebugLog A_ThisFunc, "已执行锁屏后处理任务"
-    ;    }
-    ;}
-    Event_OnScreenLocked(*) { ;如果不设置任意入参*，则回调方法就不能正确的定位到AppController类，不知原理是什么
-        DebugLog A_ThisFunc, "收到锁屏事件通知"
-        if this.mods.PreventLock.enabled {
-            this.mods.PreventLock.Disable
-            this.services.lockscreenMonitor.Stop()
-            if this.services.idleMonitor.running
-                this.services.idleMonitor.Stop()
-            this.tray.ToggleCheck('3&')
-            DebugLog A_ThisFunc, "已执行锁屏后处理任务"
-        }
-    }
-
-    /** 设置窗口置顶回调方法 */
-    Event_OnSetTopmost(obj, winTitle) {
-        this.tray.topmost.add(wintitle, objBindMethod(this.mods.topmost, 'CancelTopMost', winTitle))
-        TrayTip(winTitle "已置顶", "提示", 1)
+    OnSetTopmost(winTitle) {
+        this.topmostMenu.add(winTitle, ObjBindMethod(this.mods.Topmost, "CancelTopMost", winTitle))
+        TrayTip(Lang.T("topmost_set", winTitle), Lang.T("traytip_tip"), 1)
         SetTimer(() => TrayTip(), -2000)
-
     }
 
-    /** 取消窗口置顶回调方法 */
-    Event_OnCancelTopmost(obj, winTitle) {
-        this.tray.topmost.delete(wintitle)
-        ;TrayTip(winTitle "已取消置顶", "提示", 1)
-        ;SetTimer(() => TrayTip(), -2000)
+    OnCancelTopmost(winTitle) {
+        this.topmostMenu.delete(winTitle)
     }
-
-    Event_OnMaxIdleTimeReached(*) {
-        DebugLog A_ThisFunc, "收到最大闲置时间触发通知"
-        this.services.idleMonitor.Stop()
-        if this.mods.PreventLock.enabled {
-            this.mods.PreventLock.Disable()
-            this.services.lockscreenMonitor.Stop()
-            this.tray.ToggleCheck('3&')
-            DebugLog A_ThisFunc, "由于达到了最大闲置时间限制，已自动取消防止锁屏功能和检测服务"
-            MsgBox("由于达到了最大闲置时间限制，已自动取消防止锁屏功能和检测服务")
-        }
-
-    }
-
 }
